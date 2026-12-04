@@ -451,3 +451,6 @@ img.av { object-fit: cover; background: var(--raise); }
 .showcase-head { display: flex; align-items: center; gap: 12px; padding: 16px 16px 4px; }
 .showcase-head > div > b { display: block; font-size: 16px; }
 .showcase-head > div > span { font-size: 13px; color: var(--muted); }
+
+/* ---------- v0.1.7: videos load on tap; previews in feeds and grids ---------- */
+.vid-ph { display: block; width: 100%; height: 100%; background: linear-gradient(160deg, #1d2420, #2c3530); }

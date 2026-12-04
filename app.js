@@ -1,7 +1,7 @@
 /* Vigor trial app. Plain JavaScript, no build step. Data lives in Supabase (see supabase/schema.sql). */
 'use strict';
 
-const VERSION = '0.1.6';
+const VERSION = '0.1.7';
 const CFG = window.VIGOR_CONFIG || {};
 
 /* ---------- Exercise library ----------
@@ -244,6 +244,17 @@ function ago(ts) {
 const shortDate = ts => new Date(ts).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
 async function q(p) { const { data, error } = await p; if (error) throw error; return data; }
 const mediaUrl = path => sb.storage.from('media').getPublicUrl(path).data.publicUrl;
+// Uploaded files never change (every upload gets a new name), so phones may keep them for a year
+// instead of downloading them again. Storage downloads count against the Supabase plan's egress quota.
+const KEEP = '31536000';
+// Uploads since 0.1.7 have a small preview next to them: "abc-v.mp4" has "abc-v-t.jpg" (a video's first frame, or a smaller photo).
+const thumbOf = path => (path && /-v\.\w+$/.test(path) ? path.replace(/\.\w+$/, '-t.jpg') : null);
+// Supabase answers 402 with "Service for this project is restricted..." once the plan's quota runs out.
+function errText(e) {
+  const m = (e && e.message) || '';
+  if (e && (e.status === 402 || e.code === '402') || /restricted due to|exceed_\w*quota/i.test(m)) return 'Vigor is down for a moment while we sort out a server limit. Please try again later.';
+  return m || 'Something went wrong. Check your connection and try again.';
+}
 // Warm-up sets are logged but never count toward PRs, history or volume.
 const noWarm = qb => (S.legacy ? qb : qb.neq('kind', 'warmup'));
 const eqCol = () => (v5() ? ',equip' : ''); // the equip column arrives with schema v5
@@ -280,7 +291,7 @@ function toast(msg) {
   $('#toast').innerHTML = `<div class="toast" role="status">${esc(msg)}</div>`;
   clearTimeout(toastT); toastT = setTimeout(() => ($('#toast').innerHTML = ''), Math.max(3200, msg.length * 55));
 }
-function fail(e) { console.error(e); toast(e && e.message ? e.message : 'Something went wrong. Check your connection and try again.'); }
+function fail(e) { console.error(e); toast(errText(e)); }
 
 /* ---------- Data loading ---------- */
 async function ensureProfiles(ids) {
@@ -530,14 +541,19 @@ function computePRs() {
 }
 
 /* ---------- Rendering: shared pieces ---------- */
-function mediaHtml(p, full) {
+// full: the post's own page. small: grid and Explore tiles, which use the small preview.
+// Videos only download when someone presses play on the post's page; elsewhere they show their preview frame.
+function mediaHtml(p, full, small) {
   // On a post's own page, double-tapping the photo likes it (videos keep their player controls).
   const dbl = full && !S.legacy && p.media_kind !== 'video' ? ` data-dbl="1" data-id="${p.id}"` : '';
   if (p.media_path) {
-    const url = esc(mediaUrl(p.media_path));
-    return `<div class="media"${dbl}>${p.media_kind === 'video'
-      ? `<video src="${url}#t=0.1" playsinline preload="metadata" ${full ? 'controls' : 'muted'}></video>${full ? '' : `<span class="play">${ICON.play}</span>`}`
-      : `<img src="${url}" alt="" loading="lazy">`}</div>`;
+    const url = esc(mediaUrl(p.media_path)); const t = thumbOf(p.media_path); const turl = t ? esc(mediaUrl(t)) : '';
+    let inner;
+    if (p.media_kind === 'video') inner = full
+      ? `<video src="${url}" playsinline preload="none" controls${turl ? ` poster="${turl}"` : ''}></video>`
+      : `${turl ? `<img src="${turl}" alt="" loading="lazy" decoding="async">` : '<span class="vid-ph"></span>'}<span class="play">${ICON.play}</span>`;
+    else inner = `<img src="${small && turl ? turl : url}" alt="" loading="lazy" decoding="async">`;
+    return `<div class="media"${dbl}>${inner}</div>`;
   }
   const h = hueOf(p.id); const pr = (p.sets || []).find(s => s.is_pr);
   const acts = p.acts || []; const cpr = acts.find(a => a.is_pr); const lead = acts[0];
@@ -714,7 +730,7 @@ function exploreScreen() {
     <div class="chips" style="padding-bottom:0">${ECATS.map(([l]) => `<button class="chip" data-act="ecat" data-id="${l}" aria-pressed="${S.ecat === l}">${l}</button>`).join('')}</div>
     <p class="ex-sub">${S.esort === 'new' ? 'Newest posts from everyone, including people you don\'t follow yet.' : 'Ranked by reactions and comments, favoring recent posts.'}</p>
     ${list.length ? `<div class="egrid">${list.map(p => { const t = p.react.strong + p.react.form + p.react.inspired; const lk = p.react.like;
-      return `<button class="etile" data-act="open" data-id="${p.id}" aria-label="Open post by ${esc(handle(p.user_id))}">${mediaHtml(p)}
+      return `<button class="etile" data-act="open" data-id="${p.id}" aria-label="Open post by ${esc(handle(p.user_id))}">${mediaHtml(p, false, true)}
         <span class="etile-foot">${avatar(p.user_id)}<span class="hn">${esc(handle(p.user_id))}</span></span>
         <span class="etile-rank">${S.esort === 'new' ? ago(p.created_at) : S.legacy ? `${num(t)} reaction${t === 1 ? '' : 's'}` : `♥ ${num(lk)}${t ? ` · ${num(t)} reaction${t === 1 ? '' : 's'}` : ''}`}</span></button>`; }).join('')}</div>`
       : '<div class="empty">No posts here yet. Be the first: log a workout or tap + on your feed.</div>'}</div>`;
@@ -805,7 +821,7 @@ function profileScreen(u) {
       <button class="btn block" data-act="showcase" data-id="${u}">Showcase</button>
     </section>
     <div class="chips">${filters.map(f => `<button class="chip" data-act="gridf" data-id="${f}" aria-pressed="${S.gridFilter === f}">${f}</button>`).join('')}</div>
-    ${shown.length ? `<div class="grid">${shown.map(p => `<button data-act="open" data-id="${p.id}" aria-label="Open ${esc(p.category)} post">${mediaHtml(p)}</button>`).join('')}</div>` : '<div class="empty">Nothing here yet.</div>'}
+    ${shown.length ? `<div class="grid">${shown.map(p => `<button data-act="open" data-id="${p.id}" aria-label="Open ${esc(p.category)} post">${mediaHtml(p, false, true)}</button>`).join('')}</div>` : '<div class="empty">Nothing here yet.</div>'}
     ${mine && S.me.is_admin ? '<button class="admin-link" data-act="admin">Admin: invites, moderation and feedback</button>' : ''}
     <div style="height:24px"></div>`;
 }
@@ -1214,24 +1230,44 @@ filepick.addEventListener('change', async () => {
     render(true);
   } catch (e) { fail(e); }
 });
+// Draws an image or video frame into a JPEG no bigger than max pixels on its long side.
+function toJpeg(src, w, h, max, quality) {
+  const scale = Math.min(1, max / Math.max(w, h));
+  const c = document.createElement('canvas'); c.width = Math.round(w * scale); c.height = Math.round(h * scale);
+  c.getContext('2d').drawImage(src, 0, 0, c.width, c.height);
+  return new Promise(res => c.toBlob(res, 'image/jpeg', quality));
+}
+// A video's frame at 0.1 seconds, for the preview shown in feeds and grids. Null if the phone can't draw it.
+function videoPoster(url) {
+  return new Promise(res => {
+    const v = document.createElement('video'); let done = false;
+    const end = b => { if (!done) { done = true; clearTimeout(timer); v.removeAttribute('src'); v.load(); res(b); } };
+    const timer = setTimeout(() => end(null), 6000);
+    v.muted = true; v.playsInline = true; v.preload = 'auto';
+    v.onloadeddata = () => { v.currentTime = Math.min(0.1, (v.duration || 1) / 2); };
+    v.onseeked = () => { if (!v.videoWidth) return end(null); toJpeg(v, v.videoWidth, v.videoHeight, 720, 0.78).then(end, () => end(null)); };
+    v.onerror = () => end(null);
+    v.src = url;
+  });
+}
 async function prepareMedia(f) {
   if (f.type.startsWith('video')) {
     if (f.size > 50 * 1024 * 1024) throw new Error('That video is over 50 MB. Trim it to 60 seconds or less and try again.');
     const url = URL.createObjectURL(f);
     const dur = await new Promise(res => { const v = document.createElement('video'); v.preload = 'metadata'; v.onloadedmetadata = () => res(v.duration); v.onerror = () => res(0); v.src = url; });
     if (dur > 61) throw new Error('Videos can be up to 60 seconds. Trim it in your Photos app and try again.');
-    return { kind: 'video', blob: f, ext: (f.name.split('.').pop() || 'mp4').toLowerCase(), type: f.type || 'video/mp4', preview: url };
+    const thumb = await videoPoster(url).catch(() => null);
+    return { kind: 'video', blob: f, thumb, ext: (f.name.split('.').pop() || 'mp4').toLowerCase(), type: f.type || 'video/mp4', preview: url };
   }
-  let blob = f, type = f.type || 'image/jpeg', ext = 'jpg';
+  // Photos go up at 1280px (sharp on a phone screen) with a 480px preview for grids and Explore.
+  let blob = f, type = f.type || 'image/jpeg', ext = 'jpg', thumb = null;
   try {
     const bmp = await createImageBitmap(f);
-    const scale = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
-    const c = document.createElement('canvas'); c.width = Math.round(bmp.width * scale); c.height = Math.round(bmp.height * scale);
-    c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
-    blob = await new Promise(res => c.toBlob(res, 'image/jpeg', 0.85)); type = 'image/jpeg';
+    blob = await toJpeg(bmp, bmp.width, bmp.height, 1280, 0.82); type = 'image/jpeg';
+    thumb = await toJpeg(bmp, bmp.width, bmp.height, 480, 0.75);
   } catch (_) { ext = (f.name.split('.').pop() || 'jpg').toLowerCase(); }
   if (blob.size > 50 * 1024 * 1024) throw new Error('That photo is too large. Try a smaller one.');
-  return { kind: 'photo', blob, ext, type, preview: URL.createObjectURL(blob) };
+  return { kind: 'photo', blob, thumb, ext, type, preview: URL.createObjectURL(blob) };
 }
 // Profile photos: cropped to a centered square, 400px, JPEG, stored in the person's own media folder.
 async function squarePhoto(f) {
@@ -1250,7 +1286,7 @@ async function setAvatar(f) {
   try {
     const blob = await squarePhoto(f);
     const path = `${S.me.id}/avatar-${Date.now()}.jpg`;
-    const { error } = await sb.storage.from('media').upload(path, blob, { contentType: 'image/jpeg', upsert: false });
+    const { error } = await sb.storage.from('media').upload(path, blob, { contentType: 'image/jpeg', upsert: false, cacheControl: KEEP });
     if (error) throw error;
     const old = S.me.avatar_path;
     const rows = await q(sb.from('profiles').update({ avatar_path: path }).eq('id', S.me.id).select());
@@ -1273,8 +1309,15 @@ function findComment(id) {
   return [null, null];
 }
 async function upload(file) {
-  const path = `${S.me.id}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${file.ext}`;
-  const { error } = await sb.storage.from('media').upload(path, file.blob, { contentType: file.type, upsert: false });
+  const base = `${S.me.id}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  // The preview goes up first; the "-v" in the name says it exists, so a failed preview just leaves it out.
+  let path = `${base}.${file.ext}`;
+  if (file.thumb) {
+    const tp = `${base}-v-t.jpg`;
+    const r = await sb.storage.from('media').upload(tp, file.thumb, { contentType: 'image/jpeg', upsert: false, cacheControl: KEEP });
+    if (!r.error) path = `${base}-v.${file.ext}`;
+  }
+  const { error } = await sb.storage.from('media').upload(path, file.blob, { contentType: file.type, upsert: false, cacheControl: KEEP });
   if (error) throw error;
   return path;
 }
@@ -1359,7 +1402,7 @@ const A = {
     try {
       const p = findPost(id);
       await q(sb.from('posts').delete().eq('id', id));
-      if (p && p.media_path && p.user_id === S.me.id) await sb.storage.from('media').remove([p.media_path]);
+      if (p && p.media_path && p.user_id === S.me.id) await sb.storage.from('media').remove([p.media_path, thumbOf(p.media_path)].filter(Boolean));
       toast('Post deleted');
       if (S.stack.length && S.stack[S.stack.length - 1].id === id) S.stack.pop();
       go(S.tab);
@@ -1677,23 +1720,23 @@ const FORMS = {
     S.busy = true; S.authMsg = '';
     const { error } = await sb.auth.signInWithPassword({ email: $('#email').value.trim(), password: $('#pw').value });
     S.busy = false;
-    if (error) { S.authMsg = error.message === 'Email not confirmed' ? 'Confirm your email first: open the link we sent you, then sign in.' : error.message; S.authErr = true; render(); }
+    if (error) { S.authMsg = error.message === 'Email not confirmed' ? 'Confirm your email first: open the link we sent you, then sign in.' : errText(error); S.authErr = true; render(); }
   },
   async signup() {
     const email = $('#email').value.trim(), password = $('#pw').value;
     S.busy = true; render(true);
     const { data, error } = await sb.auth.signUp({ email, password, options: { emailRedirectTo: location.origin + location.pathname } });
     S.busy = false;
-    if (error) { S.authMsg = error.message; S.authErr = true; render(); return; }
+    if (error) { S.authMsg = errText(error); S.authErr = true; render(); return; }
     if (!data.session) { S.authMode = 'signin'; S.authMsg = 'Check your email and tap the confirmation link, then sign in here.'; S.authErr = false; render(); }
   },
   async forgot() {
     const { error } = await sb.auth.resetPasswordForEmail($('#email').value.trim(), { redirectTo: location.origin + location.pathname });
-    S.authMsg = error ? error.message : 'If that email has an account, a reset link is on its way.'; S.authErr = !!error; render();
+    S.authMsg = error ? errText(error) : 'If that email has an account, a reset link is on its way.'; S.authErr = !!error; render();
   },
   async reset() {
     const { error } = await sb.auth.updateUser({ password: $('#pw').value });
-    if (error) { S.authMsg = error.message; S.authErr = true; render(); return; }
+    if (error) { S.authMsg = errText(error); S.authErr = true; render(); return; }
     toast('Password saved'); await boot();
   },
   async onboard() {
@@ -1798,7 +1841,7 @@ async function boot() {
     S.workout = store.get('vigor.workout', null);
     if (S.workout && v5()) S.workout.ex.forEach(e => { if (MERGED[e.id]) [e.id, e.eq] = MERGED[e.id]; else if (EQUIP[e.id] && !e.eq) e.eq = EQUIP[e.id][0]; });
     go(S.workout ? 'log' : 'feed');
-  } catch (e) { S.view = 'auth'; S.authMsg = e.message; S.authErr = true; render(); }
+  } catch (e) { S.view = 'auth'; S.authMsg = errText(e); S.authErr = true; render(); }
 }
 function start() {
   if (!CFG.supabaseUrl || !CFG.supabaseAnonKey || !window.supabase) { S.view = 'setup'; render(); return; }
